@@ -2,10 +2,14 @@ const fs = require('fs');
 const { google } = require('googleapis');
 const dotenv = require('dotenv');
 const {
-    getOAuthCredentials,
+    getOAuthClientConfig,
     getOAuthToken,
     getServiceAccountCredentials,
 } = require('./googleAuthConfig');
+const {
+    createSafeGoogleDriveError,
+    formatGoogleDriveError,
+} = require('./googleDriveErrors');
 
 dotenv.config();
 
@@ -18,7 +22,13 @@ const cachedAuthClients = {
 };
 
 function getDriveAuthMode() {
-    return (process.env.GOOGLE_DRIVE_AUTH_MODE || 'auto').toLowerCase();
+    const mode = (process.env.GOOGLE_DRIVE_AUTH_MODE || 'auto').trim().toLowerCase();
+    if (!['auto', 'service_account', 'oauth'].includes(mode)) {
+        throw new Error(
+            `Unsupported GOOGLE_DRIVE_AUTH_MODE "${mode}". Use auto, service_account, or oauth.`
+        );
+    }
+    return mode;
 }
 
 async function authorizeServiceAccount() {
@@ -38,23 +48,13 @@ async function authorizeServiceAccount() {
 async function authorizeOAuth() {
     if (cachedAuthClients.oauth) return cachedAuthClients.oauth;
 
-    const credentials = getOAuthCredentials();
+    const { clientId, clientSecret, redirectUri } = getOAuthClientConfig();
     const token = getOAuthToken();
 
-    const oauthConfig = credentials.installed || credentials.web;
-
-    if (!oauthConfig) {
-        throw new Error(
-            "Unsupported credentials.json format. Expected either 'installed' or 'web' OAuth client config."
-        );
-    }
-
-    const { client_id, client_secret, redirect_uris } = oauthConfig;
-
     const oauth2Client = new google.auth.OAuth2(
-        client_id,
-        client_secret,
-        redirect_uris[0]
+        clientId,
+        clientSecret,
+        redirectUri
     );
 
     oauth2Client.setCredentials(token);
@@ -70,8 +70,54 @@ function getCandidateAuthModes() {
 }
 
 function isServiceAccountQuotaError(err) {
-    const message = err?.message || err?.cause?.message || '';
-    return message.includes('Service Accounts do not have storage quota');
+    const message = (err?.message || err?.cause?.message || '').toLowerCase();
+    return message.includes('service accounts do not have storage quota');
+}
+
+function shouldFallbackFromServiceAccount(err) {
+    const message = (err?.message || err?.cause?.message || '').toLowerCase();
+    const status = err?.response?.status || err?.status;
+
+    return (
+        isServiceAccountQuotaError(err) ||
+        [401, 403, 404].includes(status) ||
+        message.includes('service account credentials missing') ||
+        message.includes('service account client_email') ||
+        message.includes('service account private_key') ||
+        message.includes('invalid jwt') ||
+        message.includes('invalid_grant')
+    );
+}
+
+async function runDriveOperationWithFallback(operation, callback) {
+    const authModes = getCandidateAuthModes();
+    let lastError;
+
+    for (const mode of authModes) {
+        try {
+            const auth = await authorize(mode);
+            const drive = google.drive({ version: 'v3', auth });
+            const value = await callback(drive, mode);
+            return { value, mode };
+        } catch (err) {
+            lastError = err;
+            const shouldTryNextMode =
+                mode === 'service_account' &&
+                authModes.includes('oauth') &&
+                shouldFallbackFromServiceAccount(err);
+
+            if (shouldTryNextMode) {
+                console.warn(
+                    `${operation} failed with service_account; trying oauth: ${formatGoogleDriveError(err)}`
+                );
+                continue;
+            }
+
+            throw createSafeGoogleDriveError(err, `${operation} failed (${mode})`);
+        }
+    }
+
+    throw createSafeGoogleDriveError(lastError, `${operation} failed`);
 }
 
 /**
@@ -87,8 +133,7 @@ async function authorize(mode = getCandidateAuthModes()[0]) {
         }
         throw new Error(`Unsupported Google Drive auth mode: ${mode}`);
     } catch (err) {
-        console.error('Authorization error:', err);
-        throw err;
+        throw createSafeGoogleDriveError(err, `Authorization failed (${mode})`);
     }
 }
 
@@ -152,30 +197,27 @@ async function uploadFileToDrive(filePath, fileName, folderId = null) {
             };
         } catch (err) {
             lastError = err;
-            console.error(`Upload error (${mode}):`, err?.message || err);
+            console.error(`Upload error (${mode}): ${formatGoogleDriveError(err)}`);
 
             const shouldTryNextMode =
                 mode === 'service_account' &&
                 authModes.includes('oauth') &&
-                isServiceAccountQuotaError(err);
+                shouldFallbackFromServiceAccount(err);
 
             if (!shouldTryNextMode) {
-                throw err;
+                throw createSafeGoogleDriveError(err, `DOCX upload failed (${mode})`);
             }
         }
     }
 
-    throw lastError;
+    throw createSafeGoogleDriveError(lastError, 'DOCX upload failed');
 }
 
 /**
  * Make file or folder public (anyone with link)
  */
-async function setFilePermission(fileId, mode = getCandidateAuthModes()[0]) {
-    const auth = await authorize(mode);
-    const drive = google.drive({ version: 'v3', auth });
-
-    await drive.permissions.create({
+async function setFilePermission(fileId, mode = null) {
+    const createPermission = (drive) => drive.permissions.create({
         fileId,
         requestBody: {
             type: 'anyone',
@@ -184,15 +226,25 @@ async function setFilePermission(fileId, mode = getCandidateAuthModes()[0]) {
         },
         supportsAllDrives: true,
     });
+
+    if (!mode) {
+        await runDriveOperationWithFallback('Setting Drive permission', createPermission);
+        return;
+    }
+
+    try {
+        const auth = await authorize(mode);
+        const drive = google.drive({ version: 'v3', auth });
+        await createPermission(drive);
+    } catch (err) {
+        throw createSafeGoogleDriveError(err, `Setting Drive permission failed (${mode})`);
+    }
 }
 
 /**
  * Find a folder by name
  */
 async function findDriveFolder(folderName, parentFolderId = null) {
-    const auth = await authorize();
-    const drive = google.drive({ version: 'v3', auth });
-
     const parentId = parentFolderId || ROOT_DRIVE_FOLDER_ID;
 
     let query = `
@@ -205,13 +257,16 @@ async function findDriveFolder(folderName, parentFolderId = null) {
         query += ` and '${parentId}' in parents`;
     }
 
-    const res = await drive.files.list({
-        q: query,
-        fields: 'files(id, webViewLink)',
-        pageSize: 1,
-        includeItemsFromAllDrives: true,
-        supportsAllDrives: true,
-    });
+    const { value: res } = await runDriveOperationWithFallback(
+        'Finding Drive folder',
+        (drive) => drive.files.list({
+            q: query,
+            fields: 'files(id, webViewLink)',
+            pageSize: 1,
+            includeItemsFromAllDrives: true,
+            supportsAllDrives: true,
+        })
+    );
 
     if (res.data.files.length) {
         return {
@@ -227,22 +282,22 @@ async function findDriveFolder(folderName, parentFolderId = null) {
  * Create a folder
  */
 async function createDriveFolder(folderName, parentFolderId = null) {
-    const auth = await authorize();
-    const drive = google.drive({ version: 'v3', auth });
-
     const parentId = parentFolderId || ROOT_DRIVE_FOLDER_ID;
 
-    const res = await drive.files.create({
-        resource: {
-            name: folderName,
-            mimeType: 'application/vnd.google-apps.folder',
-            ...(parentId && { parents: [parentId] }),
-        },
-        fields: 'id,webViewLink',
-        supportsAllDrives: true,
-    });
+    const { value: res, mode } = await runDriveOperationWithFallback(
+        'Creating Drive folder',
+        (drive) => drive.files.create({
+            resource: {
+                name: folderName,
+                mimeType: 'application/vnd.google-apps.folder',
+                ...(parentId && { parents: [parentId] }),
+            },
+            fields: 'id,webViewLink',
+            supportsAllDrives: true,
+        })
+    );
 
-    await setFilePermission(res.data.id);
+    await setFilePermission(res.data.id, mode);
 
     return {
         folderId: res.data.id,

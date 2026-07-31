@@ -5,6 +5,10 @@ const path = require('path');
 const dotenv = require("dotenv");
 const libre = require('libreoffice-convert');
 const { uploadFileToDrive, findOrCreateDriveFolder } = require('./uploadToDrive');
+const {
+  createSafeGoogleDriveError,
+  formatGoogleDriveError,
+} = require('./googleDriveErrors');
 dotenv.config();
 
 
@@ -45,6 +49,9 @@ const convertToPDF = async (inputPath, outputPath) => {
     return false;
   }
 };
+
+const isDriveUploadRequired = () =>
+  (process.env.DRIVE_UPLOAD_REQUIRED || "false").trim().toLowerCase() === "true";
 
 const generateResumeDoc = async (data, companyName, name, jobTitle, template, uploadToDrive = false) => {
   if (!data || !Array.isArray(data.skills)) {
@@ -132,8 +139,16 @@ const generateResumeDoc = async (data, companyName, name, jobTitle, template, up
         fs.unlinkSync(pdfFilePath);
       }
     } catch (error) {
-      console.error("Error uploading DOCX to Google Drive:", error);
-      throw error;
+      const safeMessage = formatGoogleDriveError(error);
+      console.error(`Error uploading DOCX to Google Drive: ${safeMessage}`);
+
+      if (isDriveUploadRequired()) {
+        throw createSafeGoogleDriveError(error, "Required Google Drive upload failed");
+      }
+
+      console.warn(
+        "Google Drive upload is optional; retaining the generated files locally."
+      );
     }
   }
 

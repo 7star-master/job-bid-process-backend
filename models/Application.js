@@ -23,9 +23,20 @@ const applicationSchema = new mongoose.Schema({
   created_at: { type: Date, default: Date.now },
   status: {
     type: String,
-    enum: ["Pending", "Generating", "Generated", "Downloaded", "Applied"],
+    enum: [
+      "Pending",
+      "Generating",
+      "Generated",
+      "Downloaded",
+      "Applied",
+      "Failed",
+    ],
     default: "Pending",
   },
+  resumeGenerationAttempts: { type: Number, default: 0 },
+  resumeGenerationStartedAt: Date,
+  resumeGenerationNextAttemptAt: Date,
+  resumeGenerationLastError: String,
   profile: {
     type: Schema.Types.ObjectId,
     ref: "Profile",

@@ -1,25 +1,18 @@
 const fs = require("fs");
 const { google } = require("googleapis");
+require("dotenv").config();
 const {
-  getOAuthCredentials,
+  getOAuthClientConfig,
   getOAuthPaths,
 } = require("./services/googleAuthConfig");
+const { formatGoogleDriveError } = require("./services/googleDriveErrors");
 
-const credentials = getOAuthCredentials();
-const oauthConfig = credentials.installed || credentials.web;
-
-if (!oauthConfig) {
-  throw new Error(
-    "Unsupported credentials.json format. Expected either 'installed' or 'web' OAuth client config."
-  );
-}
-
-const { client_id, client_secret, redirect_uris } = oauthConfig;
+const { clientId, clientSecret, redirectUri } = getOAuthClientConfig();
 
 const oauth2Client = new google.auth.OAuth2(
-  client_id,
-  client_secret,
-  redirect_uris[0]
+  clientId,
+  clientSecret,
+  redirectUri
 );
 
 const code = process.argv[2];
@@ -36,4 +29,7 @@ async function exchangeToken() {
   console.log("token.json generated successfully");
 }
 
-exchangeToken();
+exchangeToken().catch((error) => {
+  console.error(`Token exchange failed: ${formatGoogleDriveError(error)}`);
+  process.exitCode = 1;
+});

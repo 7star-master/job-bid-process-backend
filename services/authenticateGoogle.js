@@ -1,10 +1,12 @@
 const fs = require('fs');
 const { google } = require('googleapis');
 const readline = require('readline');
+require('dotenv').config();
 const {
-    getOAuthCredentials,
+    getOAuthClientConfig,
     getOAuthPaths,
 } = require('./googleAuthConfig');
+const { formatGoogleDriveError } = require('./googleDriveErrors');
 
 const SCOPES = ['https://www.googleapis.com/auth/drive'];
 
@@ -17,22 +19,13 @@ async function authenticateGoogle() {
         const { tokenPath } = getOAuthPaths();
 
         // Load credentials
-        const credentials = getOAuthCredentials();
-        const oauthConfig = credentials.installed || credentials.web;
-
-        if (!oauthConfig) {
-            throw new Error(
-                "Unsupported credentials.json format. Expected either 'installed' or 'web' OAuth client config."
-            );
-        }
-
-        const { client_id, client_secret, redirect_uris } = oauthConfig;
+        const { clientId, clientSecret, redirectUri } = getOAuthClientConfig();
 
         // Create OAuth2 client
         const oauth2Client = new google.auth.OAuth2(
-            client_id,
-            client_secret,
-            redirect_uris[0]
+            clientId,
+            clientSecret,
+            redirectUri
         );
 
         // Generate auth URL
@@ -60,12 +53,14 @@ async function authenticateGoogle() {
                 console.log('Token saved to', tokenPath);
                 process.exit(0);
             } catch (err) {
-                console.error('Error retrieving access token', err);
+                console.error(
+                    `Error retrieving Google access token: ${formatGoogleDriveError(err)}`
+                );
                 process.exit(1);
             }
         });
     } catch (error) {
-        console.error('Authentication error:', error);
+        console.error(`Google authentication error: ${formatGoogleDriveError(error)}`);
         process.exit(1);
     }
 }
